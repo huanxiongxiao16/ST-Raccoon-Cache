@@ -12,5 +12,10 @@
   <div id="raccoon-stats" style="margin-top: 8px; font-size: 0.9em; opacity: 0.9;">
     统计加载中...
   </div>
+  <div style="margin: 12px 0 4px; font-weight:bold;">前缀诊断（最近 10 次）</div>
+  <small>仅本地会话内比较；字符单元不是 Token。消息正文、哈希和账号信息不进入报告。真实命中率以服务端 usage 为准。</small>
+  <div id="raccoon-prefix-stats" style="white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0;font-size:0.85em;"></div>
+  <button id="raccoon-prefix-export" type="button" style="margin:4px 0;">生成可复制诊断报告</button>
+  <textarea id="raccoon-prefix-report" readonly hidden rows="8" style="width:100%;box-sizing:border-box;"></textarea>
   <button id="raccoon-reset" style="margin-top: 6px; padding: 4px 10px; background: #9c4540; color: #ebe4d6; border: none; border-radius: 4px; cursor: pointer;">重置统计</button>
 </div>

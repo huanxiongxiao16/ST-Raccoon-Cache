@@ -7,12 +7,12 @@ const endpoint = '/api/backends/chat-completions/generate';
 const body = JSON.stringify({tool_choice:'none',messages:[{role:'system',content:'【主角当前档案规则】'},{role:'user',content:'synthetic'}]});
 const tick = () => new Promise(r => setTimeout(r, 5));
 async function until(fn) { for(let i=0;i<100;i++){ if(fn()) return; await tick(); } assert.fail('condition timed out'); }
-function harness(getResponse, saved={enabled:true, observeOnly:false,optimize:true}) {
+function harness(getResponse, saved={enabled:true, observeOnly:false,optimize:true}, chatId='private-chat-fixture', crypto=require('node:crypto').webcrypto) {
   const calls = [];
   const fetch = async (...args) => {calls.push(args); return getResponse(...args);};
-  const context = {window:{fetch}, SillyTavern:{getContext:()=>({extensionSettings:{st_raccoon_cache:saved}})},
+  const context = {window:{fetch}, SillyTavern:{getContext:()=>({extensionSettings:{st_raccoon_cache:saved},chatId})},
     document:{readyState:'complete', getElementById:()=>null}, 
-    setTimeout:(fn,ms)=>ms===1500?null:setTimeout(fn,ms), clearTimeout, TextDecoder, 
+    setTimeout:(fn,ms)=>ms===1500?null:setTimeout(fn,ms), clearTimeout, TextDecoder, TextEncoder, crypto, 
     console:{debug(){},log(){},warn(){}}};
   vm.createContext(context); vm.runInContext(code, context);
   return {context,calls,api:context.STRaccoonCache,fetch, request:(requestBody=body)=>context.window.fetch(endpoint,{method:'POST',body:requestBody})};
@@ -97,4 +97,121 @@ test('oversized response skipped without reading the body',async()=>{
   const r=new Response('large',{headers:{'content-type':'application/json','content-length':'3000000'}});
   const h=harness(()=>r);assert.equal(await h.request(),r); assert.equal(await r.text(),'large');
   assert.equal(h.api.getStats().observationsSkipped,1);
+});
+
+const diagBody = (content, more={}) => JSON.stringify({tool_choice:'none',model:'deepseek-test',chat_completion_source:'custom',
+  messages:[{role:'system',content:'【物品规则】'+'A'.repeat(600)},{role:'user',content}],...more});
+const rows = h => h.api.getDiagnostics().rows;
+async function diagRequest(h, b) {
+  await (await h.request(b)).json();
+  await until(()=>rows(h).at(-1)?.status!=='waiting' && h.api.getStats().observationsPending===0);
+}
+test('diagnostics locates differing text block and associates actual usage, no request changes',async()=>{
+  const h=harness(()=>json({usage:{prompt_cache_hit_tokens:800,prompt_cache_miss_tokens:200}}));
+  const a=diagBody('secret-A-'+ 'x'.repeat(300)), b=diagBody('secret-B-'+ 'x'.repeat(300));
+  await diagRequest(h,a); await diagRequest(h,b);
+  const [first, second]=rows(h);
+  assert.equal(first.status,'baseline'); assert.equal(second.status,'changed');
+  assert.equal(second.changeMessage,2); assert.equal(second.changeOffset,0);
+  assert.equal(second.sameChars, '【物品规则】'.length+600);
+  assert.equal(second.hit,800); assert.equal(second.miss,200);
+  assert.equal(second.previous,1); assert.equal(h.calls[1][1].body,b);
+  const report=JSON.stringify(h.api.getDiagnostics());
+  for(const secret of ['secret-A','secret-B','private-chat-fixture','deepseek-test','A'.repeat(20)]) assert.ok(!report.includes(secret));
+  assert.ok(!/[a-f0-9]{64}/.test(report));
+});
+test('precisely isolates a late changed block, lower bound not a token claim',async()=>{
+  const h=harness(()=>json({}));
+  await diagRequest(h,diagBody('x'.repeat(800)+'old'));
+  await diagRequest(h,diagBody('x'.repeat(800)+'new'));
+  const r=rows(h).at(-1);
+  assert.equal(r.changeOffset,768);assert.equal(r.changeMessage,2);
+  assert.equal(r.sameChars,'【物品规则】'.length+600+768);
+  assert.equal(r.hit,null);
+});
+test('identical requests and appended messages preserve lower bound',async()=>{
+  const h=harness(()=>json({}));const a=diagBody('abc');
+  await diagRequest(h,a);await diagRequest(h,a);
+  assert.equal(rows(h).at(-1).status,'identical');
+  const b=JSON.parse(a);b.messages.push({role:'assistant',content:'reply'});
+  await diagRequest(h,JSON.stringify(b));
+  const r=rows(h).at(-1);assert.equal(r.status,'boundary');assert.equal(r.changeMessage,3);
+  assert.equal(r.sameChars,'【物品规则】'.length+600+3);
+});
+test('changed model, tools and unknown chat are not compared',async()=>{
+  const h=harness(()=>json({}));
+  await diagRequest(h,diagBody('abc'));await diagRequest(h,diagBody('abc',{model:'different'}));
+  assert.equal(rows(h).at(-1).status,'baseline');
+  await diagRequest(h,diagBody('abc',{model:'different',tools:[{type:'function',function:{name:'fixture'}}]}));
+  assert.equal(rows(h).at(-1).status,'controls-changed');
+  const u=harness(()=>json({}),{enabled:true},null);
+  await diagRequest(u,diagBody('abc'));assert.equal(rows(u)[0].status,'unknown-chat');
+});
+test('unsupported browser and non-text, oversized samples safely skip',async()=>{
+  const h=harness(()=>json({}),{enabled:true},'chat',null);
+  await diagRequest(h,diagBody('abc'));assert.equal(rows(h)[0].status,'crypto-unavailable');
+  const t=harness(()=>json({}));const obj=JSON.parse(diagBody('abc'));
+  obj.messages[1].content=[{type:'text',text:'fixture'}];
+  await diagRequest(t,JSON.stringify(obj));assert.equal(rows(t)[0].status,'unsupported-messages');
+  await diagRequest(t,diagBody('x'.repeat(524288)));assert.equal(rows(t).at(-1).status,'too-large');
+  await diagRequest(t,diagBody('abc'));assert.equal(rows(t).at(-1).status,'baseline');
+});
+test('diagnostic results bounded and reset/disable clears data',async()=>{
+  const h=harness(()=>json({}));
+  for(let i=0;i<12;i++) await diagRequest(h,diagBody('fixture-'+i));
+  assert.equal(rows(h).length,10); assert.equal(rows(h)[0].id,3);
+  h.api.resetStats(); assert.equal(rows(h).length,0);
+  await diagRequest(h,diagBody('fixture'));assert.equal(rows(h)[0].status,'baseline');
+  h.api.enable(false);assert.equal(rows(h).length,0);
+});
+test('in-flight hash reset does not repopulate report; hashing never delays response',async()=>{
+  const real=require('node:crypto').webcrypto;
+  let release;const gate=new Promise(r=>release=r);
+  const delayed={subtle:{generateKey:(...args)=>real.subtle.generateKey(...args),sign:async(...args)=>{await gate;return real.subtle.sign(...args);}}};
+  const h=harness(()=>json({}),{enabled:true},'chat',delayed);
+  const resp=await Promise.race([h.request(diagBody('fixture')),new Promise((_,rej)=>setTimeout(()=>rej(Error('diagnosis delayed request')),200))]);
+  await resp.json();assert.equal(rows(h)[0].status,'waiting');h.api.resetStats();release();
+  await tick();await tick();assert.equal(rows(h).length,0);
+});
+test('parallel requests never associate usage with wrong diagnostic row; overload skips',async()=>{
+  const real=require('node:crypto').webcrypto;
+  let release;const gate=new Promise(r=>release=r);
+  const delayed={subtle:{generateKey:(...args)=>real.subtle.generateKey(...args),sign:async(...args)=>{await gate;return real.subtle.sign(...args);}}};
+  let count=0;const h=harness(()=>json({usage:{prompt_cache_hit_tokens:++count,prompt_cache_miss_tokens:10}}),{enabled:true},'chat',delayed);
+  const responses=await Promise.all([h.request(diagBody('A')),h.request(diagBody('B')),h.request(diagBody('C'))]);
+  await Promise.all(responses.map(r=>r.json()));await until(()=>h.api.getStats().cacheSamples===3);
+  assert.equal(rows(h)[2].status,'busy');release();
+  await until(()=>rows(h)[1].status!=='waiting');
+  assert.deepEqual(Array.from(rows(h),r=>r.hit),[1,2,3]);
+  await diagRequest(h,diagBody('D'));assert.equal(rows(h).at(-1).status,'baseline');
+});
+test('settings panel IDs bind to diagnostic display, report and reset through entry point',async()=>{
+  const html=fs.readFileSync(require('node:path').join(__dirname,'../settings.html'),'utf8');
+  const elements=Object.fromEntries([...html.matchAll(/id="([^"]+)"/g)].map(m=>[m[1],{checked:false,hidden:true,value:'',textContent:'',select(){this.selected=true;}}]));
+  const ctx={window:{},SillyTavern:{getContext:()=>({chatId:'fixture',extensionSettings:{st_raccoon_cache:{enabled:false}}})},
+    document:{readyState:'complete',getElementById:id=>elements[id]||null,
+      querySelector:()=>({appendChild(){}}),createElement:()=>({innerHTML:''})},
+    crypto:require('node:crypto').webcrypto,TextEncoder,TextDecoder,
+    setTimeout:(f,ms)=>setTimeout(f,ms===1500?0:ms),clearTimeout,
+    fetch:async()=>new Response(html),
+    console:{debug(){},log(){},warn(){}}};
+  ctx.window.fetch=async()=>json({usage:{prompt_cache_hit_tokens:42,prompt_cache_miss_tokens:58}});
+  vm.createContext(ctx);vm.runInContext(code,ctx);
+  await until(()=>typeof elements['raccoon-enabled'].onchange==='function');
+  elements['raccoon-enabled'].checked=true;elements['raccoon-enabled'].onchange();
+  for (const x of ['fixtureA','fixtureB']) {
+    await (await ctx.window.fetch(endpoint,{method:'POST',body:diagBody(x)})).json();
+    await until(()=>ctx.STRaccoonCache.getDiagnostics().rows.at(-1).status!=='waiting'&&ctx.STRaccoonCache.getStats().observationsPending===0);
+  }
+  assert.match(elements['raccoon-prefix-stats'].textContent,/第2条/);
+  assert.match(elements['raccoon-prefix-stats'].textContent,/42\.0%/);
+  elements['raccoon-prefix-export'].onclick();
+  const report=JSON.parse(elements['raccoon-prefix-report'].value);
+  assert.equal(report.rows[1].hit,42);
+  assert.equal(report.rows[1].changeMessage,2);
+  assert.equal(elements['raccoon-prefix-report'].selected,true);
+  elements['raccoon-reset'].onclick();
+  assert.equal(elements['raccoon-prefix-report'].value,'');
+  assert.equal(elements['raccoon-prefix-report'].hidden,true);
+  assert.match(elements['raccoon-prefix-stats'].textContent,/等待/);
 });

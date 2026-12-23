@@ -8,9 +8,9 @@
   "js": "index.js",
   "css": "style.css",
   "author": "浣熊小",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "homePage": "https://github.com/huanxiongxiao16/ST-Raccoon-Cache",
   "auto_update": false,
   "minimum_client_version": "1.12.0",
-  "description": "柏宝书副 API 请求的只读缓存观察，非阻塞统计。默认关闭，暂不重排请求。"
+  "description": "柏宝书副 API 请求的只读缓存观察，非阻塞统计及本地前缀变化诊断。默认关闭，暂不重排请求。"
 }

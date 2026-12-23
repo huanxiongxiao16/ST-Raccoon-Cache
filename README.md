@@ -1,8 +1,16 @@
-# 浣熊缓存助手 (ST-Raccoon-Cache) v0.4.0
+# 浣熊缓存助手 (ST-Raccoon-Cache) v0.5.0
 
 SillyTavern 的柏宝书副 API 缓存观察扩展。默认关闭。不修改上游、不修改请求及记忆，不额外调用 API，不上传数据。
 
-## 本次修复
+## v0.5.0 新增：本地前缀诊断
+
+- 对同一已知会话、相同声明模型/来源/路由的相邻已识别请求，逐消息比较元信息与 256 UTF-16 字符单元分块的会话内 HMAC 指纹，显示首次变化消息/角色、变化区间与已确认相同字符前缀下界。工具定义或工具选择改变时不比较。
+- 前缀长度是客户端 messages 的文本字符单元估算，**不是 token 数或服务端缓存预测**；中转层和服务端可能改变最终输入。显示同次响应的真实缓存命中（仅完整用量），缺失为未知。
+- 最近 10 条数字/状态可复制报告不含聊天正文、指纹、会话 ID、模型地址或密钥。指纹仅在当前页面内存保留，刷新/关闭/重置清除基线与诊断；不上传、不持久化，不发送额外 API 请求。
+- 非纯文本、未知会话、无 Web Crypto 安全接口、超过 512 Ki UTF-16 单元/512 条消息或诊断繁忙时明确跳过；最多两个待诊断请求，每批最多 16 次 HMAC，不阻塞原请求返回。
+- 请正常使用柏宝书后复制诊断报告定位变化，不需额外制造付费请求。观察模式仍不修改任何请求。
+
+## v0.4.0 修复
 
 - 非阻塞观察：原始 fetch 响应立即交还给酒馆；后台统计 JSON 或常见 SSE data 帧中的 usage，不等整个流结束才返回。
 - 缓存计数保留真实的 0；缺失、负数、非整数或字符串不计作真实计数。仅汇总同时提供有效命中/未命中 token 数的响应，显示覆盖数。无完整计数或总计为 0 时命中率显示「未知」。输入/输出 token 单独统计。
@@ -15,7 +23,6 @@ SillyTavern 的柏宝书副 API 缓存观察扩展。默认关闭。不修改上
 ## 安装与升级
 
 1. SillyTavern → 扩展 → 安装扩展，或已有扩展选择更新。
-   私有仓库需要使用有权限的 GitHub 连接，仓库不公开。
    https://github.com/huanxiongxiao16/ST-Raccoon-Cache
 2. 刷新/重启酒馆。在扩展设置中打开「启用插件」。
 3. 观察模式固定启用；优化暂不可启用。卸载扩展不会修改柏宝书记忆。
@@ -24,6 +31,7 @@ SillyTavern 的柏宝书副 API 缓存观察扩展。默认关闭。不修改上
 ```js
 STRaccoonCache.enable(true);
 STRaccoonCache.getStats();
+STRaccoonCache.getDiagnostics();
 STRaccoonCache.resetStats();
 STRaccoonCache.enable(false);
 ```
@@ -42,4 +50,4 @@ node --test tests/observe.test.cjs
 DeepSeek 缓存说明：https://api-docs.deepseek.com/guides/kv_cache/
 
 作者：浣熊小  
-仅用于个人与测试，未经确认前保持私有。
+仅用于个人与测试。

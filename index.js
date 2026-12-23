@@ -1,4 +1,4 @@
-/* ST-Raccoon-Cache V0.4
+/* ST-Raccoon-Cache V0.5
  * 针对柏宝书副 API 请求的缓存友好型优化
  * 默认关闭。仅观察；不修改请求。
  * 不修改上游、不额外调用 API、不上传数据。
@@ -23,6 +23,184 @@
   const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
   const OBSERVATION_TIMEOUT_MS = 30000;
   let activeObservations = 0;
+  // Session-only keyed fingerprints: no prompt text, identifiers or hashes in reports.
+  const PREFIX_CHUNK = 256; // UTF-16 units, deliberately NOT tokens
+  const MAX_PREFIX_BODY = 512 * 1024;
+  const MAX_PREFIX_MESSAGES = 512;
+  const MAX_PREFIX_PENDING = 2;
+  const MAX_PREFIX_ROWS = 10;
+  let prefixRows = [], previousPrefix = null, diagnosticEpoch = 0;
+  let prefixSequence = 0, prefixPending = 0, prefixQueue = Promise.resolve();
+  let sessionKeyPromise = null;
+
+  function clearDiagnostics() {
+    diagnosticEpoch++;
+    prefixRows = [];
+    previousPrefix = null;
+    prefixSequence = 0;
+    const report = document.getElementById('raccoon-prefix-report');
+    if (report) { report.value = ''; report.hidden = true; }
+  }
+
+  function diagnosticRow() {
+    const row = { id: ++prefixSequence, status: 'waiting', previous: null,
+      sameChars: null, totalChars: null, changeMessage: null, changeRole: null,
+      changeOffset: null, uncertainChars: null, hit: null, miss: null };
+    prefixRows.push(row);
+    if (prefixRows.length > MAX_PREFIX_ROWS) prefixRows.shift();
+    return row;
+  }
+
+  function roleLabel(role) {
+    return ['system', 'user', 'assistant', 'tool', 'developer'].includes(role) ? role : 'other';
+  }
+
+  async function fingerprint(key, value) {
+    // JSON encoding preserves even isolated UTF-16 surrogate units.
+    const bytes = new TextEncoder().encode(JSON.stringify(value));
+    const digest = await globalThis.crypto.subtle.sign('HMAC', key, bytes);
+    return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function buildPrefix(body, scope, epoch) {
+    if (!globalThis.crypto?.subtle) return { status: 'crypto-unavailable' };
+    if (scope === null) return { status: 'unknown-chat' };
+    if (body.messages.length > MAX_PREFIX_MESSAGES ||
+        body.messages.some(m => !m || typeof m.content !== 'string')) {
+      return { status: 'unsupported-messages' };
+    }
+    sessionKeyPromise ??= globalThis.crypto.subtle.generateKey(
+      { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const key = await sessionKeyPromise;
+    const scopeHash = await fingerprint(key, scope);
+    const controls = await fingerprint(key, [body.tools ?? null, body.tool_choice ?? null,
+      body.functions ?? null, body.function_call ?? null]);
+    const messages = [];
+    let totalChars = 0;
+    for (const m of body.messages) {
+      if (epoch !== diagnosticEpoch) return { status: 'cancelled' };
+      const { content, ...metadata } = m;
+      const meta = await fingerprint(key, metadata);
+      const chunks = [];
+      // Bound concurrent digest work even on mobile; never retain raw text across samples.
+      for (let offset = 0; offset < content.length; offset += PREFIX_CHUNK * 16) {
+        if (epoch !== diagnosticEpoch) return { status: 'cancelled' };
+        const batch = [];
+        for (let j = offset; j < Math.min(content.length, offset + PREFIX_CHUNK * 16); j += PREFIX_CHUNK) {
+          batch.push(fingerprint(key, content.slice(j, j + PREFIX_CHUNK)));
+        }
+        chunks.push(...await Promise.all(batch));
+        // Give the host a chance to process UI/stream events.
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      messages.push({ meta, chunks, length: content.length, role: roleLabel(m.role) });
+      totalChars += content.length;
+    }
+    return { status: 'ready', scopeHash, controls, messages, totalChars };
+  }
+
+  function comparePrefix(before, after, row) {
+    row.totalChars = after.totalChars;
+    if (!before || before.id !== row.id - 1 || before.scopeHash !== after.scopeHash) {
+      row.status = 'baseline';
+      return;
+    }
+    row.previous = before.id;
+    if (before.controls !== after.controls) { row.status = 'controls-changed'; return; }
+    let same = 0;
+    const a = before.messages, b = after.messages;
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      const x = a[i], y = b[i];
+      if (!x || !y || x.meta !== y.meta) {
+        row.status = 'boundary'; row.sameChars = same;
+        row.changeMessage = i + 1; row.changeRole = (y || x).role;
+        row.changeOffset = 0; row.uncertainChars = 0;
+        return;
+      }
+      let offset = 0;
+      const n = Math.min(x.chunks.length, y.chunks.length);
+      for (let j = 0; j < n; j++) {
+        if (x.chunks[j] !== y.chunks[j]) {
+          row.status = 'changed'; row.sameChars = same + offset;
+          row.changeMessage = i + 1; row.changeRole = y.role;
+          row.changeOffset = offset;
+          row.uncertainChars = Math.min(PREFIX_CHUNK - 1, x.length - offset, y.length - offset);
+          return;
+        }
+        offset += Math.min(PREFIX_CHUNK, x.length - offset, y.length - offset);
+      }
+      if (x.length !== y.length) {
+        row.status = 'changed'; row.sameChars = same + offset;
+        row.changeMessage = i + 1; row.changeRole = y.role;
+        row.changeOffset = offset; row.uncertainChars = 0;
+        return;
+      }
+      same += y.length;
+    }
+    row.status = 'identical'; row.sameChars = same;
+  }
+
+  function queuePrefix(body, bodyLength, row) {
+    const epoch = diagnosticEpoch;
+    if (bodyLength > MAX_PREFIX_BODY || prefixPending >= MAX_PREFIX_PENDING) {
+      row.status = bodyLength > MAX_PREFIX_BODY ? 'too-large' : 'busy';
+      return;
+    }
+    // Compare only adjacent recognized requests in the same known conversation
+    // and same declared model/provider/route; never combine different chats.
+    let scope = null;
+    try {
+      const ctx = SillyTavern.getContext?.();
+      const chat = ctx?.chatId;
+      if (typeof chat === 'string' && chat.length) {
+        scope = [chat, ctx.groupId ?? null, ctx.characterId ?? null, body.model ?? null,
+          body.chat_completion_source ?? null, body.reverse_proxy ?? null,
+          body.custom_url ?? null, body.api_url ?? null, body.proxy_url ?? null];
+      }
+    } catch { /* Unknown chat means no comparison. */ }
+    prefixPending++;
+    prefixQueue = prefixQueue.then(async () => {
+      if (epoch !== diagnosticEpoch) return;
+      const sample = await buildPrefix(body, scope, epoch);
+      if (epoch !== diagnosticEpoch) return;
+      if (sample.status === 'ready') {
+        comparePrefix(previousPrefix, sample, row);
+        previousPrefix = { ...sample, id: row.id };
+      } else {
+        row.status = sample.status;
+        previousPrefix = null;
+      }
+    }).catch(() => {
+      if (epoch === diagnosticEpoch) { row.status = 'error'; previousPrefix = null; }
+    }).finally(() => {
+      prefixPending--;
+      if (epoch === diagnosticEpoch) updateStatsUI();
+    });
+  }
+
+  function diagnosticsReport() {
+    return { unit: 'UTF-16 字符单元（非 token）', blockSize: PREFIX_CHUNK,
+      note: '仅客户端 messages 局部前缀估算；同会话、同声明模型/来源相邻识别请求；实际命中另列。',
+      rows: prefixRows.map(row => ({ ...row })) };
+  }
+
+  function formatDiagnostics() {
+    const labels = { waiting: '计算中', baseline: '建立基线', 'controls-changed': '工具定义/选择变化，不比较',
+      'unknown-chat': '未识别会话，不比较', 'crypto-unavailable': '浏览器未提供安全哈希',
+      'unsupported-messages': '非纯文本或消息过多', 'too-large': '请求超限',
+      busy: '诊断忙，跳过', error: '诊断失败', cancelled: '已取消' };
+    return prefixRows.length ? prefixRows.map(r => {
+      let detail = labels[r.status] || '';
+      if (r.status === 'identical') detail = '消息完全相同';
+      if (r.status === 'boundary') detail = '消息边界/结构变化：第' + r.changeMessage + '条 (' + r.changeRole + ')';
+      if (r.status === 'changed') detail = '第' + r.changeMessage + '条 (' + r.changeRole + ')，变化位于字符单元 ' +
+        (r.changeOffset + 1) + '–' + (r.changeOffset + Math.max(1, r.uncertainChars + 1)) + ' 附近';
+      const prefix = r.sameChars === null ? '' : ' | 已确认相同前缀 ≥ ' + r.sameChars + '/' + r.totalChars + ' 字符单元';
+      const total = r.hit === null || r.miss === null ? 0 : r.hit + r.miss;
+      const actual = total > 0 ? (100 * r.hit / total).toFixed(1) + '% (' + r.hit + '/' + total + ')' : '未知';
+      return '#' + r.id + (r.previous === null ? '' : ' vs #' + r.previous) + ' ' + detail + prefix + ' | 实际命中 ' + actual;
+    }).join('\n') : '等待已识别的柏宝书请求…';
+  }
   let stats = {
     requests: 0,
     identified: 0,
@@ -109,6 +287,8 @@
 
   function updateStatsUI() {
     const el = document.getElementById('raccoon-stats');
+    const diag = document.getElementById('raccoon-prefix-stats');
+    if (diag) diag.textContent = formatDiagnostics();
     if (!el) return;
     const input = stats.inputSamples ? stats.inputTokens : '未知';
     const output = stats.outputSamples ? stats.outputTokens : '未知';
@@ -121,13 +301,14 @@
 
   function resetStats() {
     statsEpoch++;
+    clearDiagnostics();
     Object.keys(stats).forEach(k => { stats[k] = 0; });
     updateStatsUI();
   }
 
   // Independent background read; always preserve and return the original Response.
   // Bound size, concurrent readers and time, and never await cancellation of a tee.
-  async function observeResponse(response, epoch) {
+  async function observeResponse(response, epoch, row) {
     let reader, timer, timedOut = false;
     try {
       if (!response.ok || !response.body || activeObservations >= MAX_OBSERVATIONS) {
@@ -180,7 +361,12 @@
       buffer += decoder.decode();
       if (isSSE) consumeSSE(true);
       else lastUsage = extractUsage(JSON.parse(buffer));
-      if (epoch === statsEpoch) recordUsage(lastUsage);
+      if (epoch === statsEpoch) {
+        recordUsage(lastUsage);
+        if (lastUsage && row && lastUsage.cacheHit !== null && lastUsage.cacheMiss !== null) {
+          row.hit = lastUsage.cacheHit; row.miss = lastUsage.cacheMiss;
+        }
+      }
     } catch {
       if (epoch === statsEpoch) stats.observationsSkipped++;
     } finally {
@@ -215,9 +401,16 @@
       settings.enabled = enabled.checked;
       saveSettings();
       if (settings.enabled) installFetchHook();
-      else uninstallFetchHook();
+      else { clearDiagnostics(); uninstallFetchHook(); updateStatsUI(); }
     };
     if (resetBtn) resetBtn.onclick = resetStats;
+    const exportBtn = document.getElementById('raccoon-prefix-export');
+    const reportBox = document.getElementById('raccoon-prefix-report');
+    if (exportBtn && reportBox) exportBtn.onclick = () => {
+      reportBox.hidden = false;
+      reportBox.value = JSON.stringify(diagnosticsReport(), null, 2);
+      reportBox.select();
+    };
     updateStatsUI();
   }
 
@@ -244,10 +437,15 @@
       const epoch = statsEpoch;
       if (settings.logToConsole) console.debug('[ST-Raccoon-Cache] 识别到柏宝书副请求（仅观察）');
       updateStatsUI();
-      const response = await upstream.call(this, input, init);
+      const row = diagnosticRow();
+      // Start original request before scheduling hashing. No await on diagnostics.
+      const pendingResponse = upstream.call(this, input, init);
+      queuePrefix(body, init.body.length, row);
+      updateStatsUI();
+      const response = await pendingResponse;
       if (settings.enabled && epoch === statsEpoch) {
         // Do not await parsing, even for a delayed or streaming response.
-        void observeResponse(response, epoch);
+        void observeResponse(response, epoch, row);
       }
       return response;
     };
@@ -297,7 +495,7 @@
     loadSettings();
     if (settings.enabled) installFetchHook();
     setTimeout(injectSettings, 1500);
-    console.log('[ST-Raccoon-Cache] V0.4 已加载。默认关闭。');
+    console.log('[ST-Raccoon-Cache] V0.5 已加载。默认关闭。');
   }
 
   if (document.readyState === 'loading') {
@@ -311,7 +509,7 @@
       settings.enabled = !!on;
       saveSettings();
       if (on) installFetchHook();
-      else uninstallFetchHook();
+      else { clearDiagnostics(); uninstallFetchHook(); updateStatsUI(); }
       const el = document.getElementById('raccoon-enabled');
       if (el) el.checked = settings.enabled;
     },
@@ -330,6 +528,7 @@
       hitRate: hitRate(),
       note: '只汇总同时存在且有效的命中/未命中计数；没有数据不等于零'
     }),
+    getDiagnostics: diagnosticsReport,
     resetStats
   };
 })();
