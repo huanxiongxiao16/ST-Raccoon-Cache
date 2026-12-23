@@ -1,6 +1,6 @@
-/* ST-Raccoon-Cache V0.2
+/* ST-Raccoon-Cache V0.3
  * 针对柏宝书副 API 请求的缓存友好型优化
- * 默认关闭。支持观察模式与优化模式。
+ * 默认关闭。支持观察模式与优化模式 + 基础设置面板。
  * 不修改上游、不额外调用 API、不上传数据。
  */
 
@@ -103,6 +103,55 @@
     };
   }
 
+  function updateStatsUI() {
+    const el = document.getElementById('raccoon-stats');
+    if (!el) return;
+    const totalCache = stats.cacheHitTokens + stats.cacheMissTokens;
+    const hitRate = totalCache > 0
+      ? ((stats.cacheHitTokens / totalCache) * 100).toFixed(1) + '%'
+      : '未知';
+    el.innerHTML = `
+      识别: ${stats.identified} | 优化: ${stats.optimized} | 前缀改善: ${stats.prefixImproved}<br>
+      输入 Token: ${stats.inputTokens || '未知'} | 输出 Token: ${stats.outputTokens || '未知'}<br>
+      缓存命中率: ${hitRate}
+    `;
+  }
+
+  function bindSettingsUI() {
+    const enabled = document.getElementById('raccoon-enabled');
+    const observe = document.getElementById('raccoon-observe');
+    const optimize = document.getElementById('raccoon-optimize');
+    const resetBtn = document.getElementById('raccoon-reset');
+
+    if (!enabled) return;
+
+    enabled.checked = settings.enabled;
+    observe.checked = settings.observeOnly;
+    optimize.checked = settings.optimize;
+
+    enabled.onchange = () => {
+      settings.enabled = enabled.checked;
+      saveSettings();
+      if (settings.enabled) installFetchHook();
+      else uninstallFetchHook();
+    };
+    observe.onchange = () => {
+      settings.observeOnly = observe.checked;
+      saveSettings();
+    };
+    optimize.onchange = () => {
+      settings.optimize = optimize.checked;
+      saveSettings();
+    };
+    if (resetBtn) {
+      resetBtn.onclick = () => {
+        Object.keys(stats).forEach(k => { stats[k] = 0; });
+        updateStatsUI();
+      };
+    }
+    updateStatsUI();
+  }
+
   async function installFetchHook() {
     if (originalFetch) return;
     originalFetch = window.fetch.bind(window);
@@ -167,6 +216,7 @@
         if (usage.output != null) stats.outputTokens += usage.output;
         if (usage.cacheHit != null) stats.cacheHitTokens += usage.cacheHit;
         if (usage.cacheMiss != null) stats.cacheMissTokens += usage.cacheMiss;
+        updateStatsUI();
       } catch { /* 流式或非 JSON */ }
 
       return response;
@@ -180,11 +230,40 @@
     }
   }
 
+  async function injectSettings() {
+    try {
+      const container = document.querySelector('#extensions_settings') ||
+                        document.querySelector('.extensions_block') ||
+                        document.querySelector('#extensions');
+      if (!container) return;
+
+      const existing = document.getElementById('raccoon-cache-panel-root');
+      if (existing) existing.remove();
+
+      const root = document.createElement('div');
+      root.id = 'raccoon-cache-panel-root';
+      try {
+        const resp = await fetch('/scripts/extensions/third-party/ST-Raccoon-Cache/settings.html');
+        if (resp.ok) {
+          root.innerHTML = await resp.text();
+        } else {
+          root.innerHTML = '<div style="padding:8px;color:#9c4540;">设置面板加载失败（请确认扩展已安装）</div>';
+        }
+      } catch {
+        root.innerHTML = '<div style="padding:8px;color:#9c4540;">设置面板加载失败</div>';
+      }
+      container.appendChild(root);
+      bindSettingsUI();
+    } catch (e) {
+      console.warn('[ST-Raccoon-Cache] 设置面板注入失败', e);
+    }
+  }
+
   function init() {
     loadSettings();
     if (settings.enabled) installFetchHook();
-    console.log('[ST-Raccoon-Cache] V0.2 已加载。默认关闭。');
-    console.log('[ST-Raccoon-Cache] 控制：STRaccoonCache.enable(true) / setObserveOnly(false) / setOptimize(true) / getStats()');
+    setTimeout(injectSettings, 1500);
+    console.log('[ST-Raccoon-Cache] V0.3 已加载。默认关闭。');
   }
 
   if (document.readyState === 'loading') {
@@ -199,17 +278,20 @@
       saveSettings();
       if (on) installFetchHook();
       else uninstallFetchHook();
-      console.log('[ST-Raccoon-Cache] ' + (on ? '已启用' : '已关闭'));
+      const el = document.getElementById('raccoon-enabled');
+      if (el) el.checked = settings.enabled;
     },
     setObserveOnly: (v) => {
       settings.observeOnly = !!v;
       saveSettings();
-      console.log('[ST-Raccoon-Cache] 观察模式: ' + settings.observeOnly);
+      const el = document.getElementById('raccoon-observe');
+      if (el) el.checked = settings.observeOnly;
     },
     setOptimize: (v) => {
       settings.optimize = !!v;
       saveSettings();
-      console.log('[ST-Raccoon-Cache] 优化模式: ' + settings.optimize);
+      const el = document.getElementById('raccoon-optimize');
+      if (el) el.checked = settings.optimize;
     },
     getStats: () => {
       const totalCache = stats.cacheHitTokens + stats.cacheMissTokens;
@@ -218,7 +300,7 @@
     },
     resetStats: () => {
       Object.keys(stats).forEach(k => { stats[k] = 0; });
-      console.log('[ST-Raccoon-Cache] 统计已重置');
+      updateStatsUI();
     }
   };
 })();
