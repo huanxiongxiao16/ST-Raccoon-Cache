@@ -2,13 +2,15 @@
   "display_name": "浣熊缓存助手 (ST-Raccoon-Cache)",
   "loading_order": 50,
   "requires": [],
-  "optional": ["third-party/ST-BaiBai-Book"],
+  "optional": [
+    "third-party/ST-BaiBai-Book"
+  ],
   "js": "index.js",
   "css": "style.css",
   "author": "浣熊小",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "homePage": "https://github.com/huanxiongxiao16/ST-Raccoon-Cache",
   "auto_update": false,
   "minimum_client_version": "1.12.0",
-  "description": "针对柏宝书副 API 请求进行缓存友好型优化，降低 DeepSeek 实际消费。默认关闭。"
+  "description": "柏宝书副 API 请求的只读缓存观察，非阻塞统计。默认关闭，暂不重排请求。"
 }
