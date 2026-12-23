@@ -1,6 +1,6 @@
-/* ST-Raccoon-Cache V0.3
+/* ST-Raccoon-Cache V0.4
  * 针对柏宝书副 API 请求的缓存友好型优化
- * 默认关闭。支持观察模式与优化模式 + 基础设置面板。
+ * 默认关闭。仅观察；不修改请求。
  * 不修改上游、不额外调用 API、不上传数据。
  */
 
@@ -17,6 +17,12 @@
 
   let settings = { ...DEFAULT_SETTINGS };
   let originalFetch = null;
+  let installedHook = null;
+  let statsEpoch = 0;
+  const MAX_OBSERVATIONS = 4;
+  const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+  const OBSERVATION_TIMEOUT_MS = 30000;
+  let activeObservations = 0;
   let stats = {
     requests: 0,
     identified: 0,
@@ -25,7 +31,13 @@
     cacheMissTokens: 0,
     inputTokens: 0,
     outputTokens: 0,
-    prefixImproved: 0
+    prefixImproved: 0,
+    usageResponses: 0,
+    cacheSamples: 0,
+    inputSamples: 0,
+    outputSamples: 0,
+    observationsPending: 0,
+    observationsSkipped: 0
   };
 
   function loadSettings() {
@@ -33,6 +45,9 @@
       const ctx = SillyTavern.getContext?.();
       const saved = ctx?.extensionSettings?.[SETTINGS_KEY];
       if (saved) Object.assign(settings, saved);
+      // Upgrade cannot silently reactivate the unvalidated v0.3 reordering.
+      settings.observeOnly = true;
+      settings.optimize = false;
     } catch (e) { /* ignore */ }
   }
 
@@ -47,74 +62,139 @@
   }
 
   function isBaiBaiRequest(body) {
-    if (!body || typeof body !== 'object') return false;
-    if (body.tool_choice !== 'none') return false;
-    const messages = body.messages;
-    if (!Array.isArray(messages) || messages.length === 0) return false;
-    const text = messages.map(m => (typeof m.content === 'string' ? m.content : '')).join('\n');
-    return /\[BBS_REQ:/.test(text) ||
-           /【主角当前档案规则】/.test(text) ||
-           /【物品规则】/.test(text) ||
-           /检查记录与最终结果输出协议/.test(text) ||
-           /柏宝书/.test(text);
+    if (!body || body.tool_choice !== 'none' || !Array.isArray(body.messages)) return false;
+    // Require specific protocol evidence; ordinary chat mentioning the book is not a match.
+    const systemText = body.messages.filter(m => m?.role === 'system' && typeof m.content === 'string')
+      .map(m => m.content).join('\n');
+    return /\[BBS_REQ:[^\]\r\n]+\]/.test(systemText) ||
+      /【主角当前档案规则】|【物品规则】|检查记录与最终结果输出协议/.test(systemText);
   }
 
-  function optimizeMessages(messages) {
-    if (!Array.isArray(messages) || messages.length < 2) return messages;
-    const fixedRules = [];
-    const dynamic = [];
-    for (const msg of messages) {
-      const content = typeof msg.content === 'string' ? msg.content : '';
-      const isFixedRule = msg.role === 'system' && (
-        /【主角当前档案规则】/.test(content) ||
-        /【物品规则】/.test(content) ||
-        /【计划|悬念】/.test(content) ||
-        /输出协议|检查记录/.test(content)
-      );
-      if (isFixedRule) fixedRules.push(msg);
-      else dynamic.push(msg);
+  function readCounter(usage, ...names) {
+    // A reported zero is valid; absent, negative, fractional and string values are not.
+    for (const name of names) {
+      if (usage[name] == null) continue;
+      return Number.isSafeInteger(usage[name]) && usage[name] >= 0 ? usage[name] : null;
     }
-    if (fixedRules.length === 0) return messages;
-    const reordered = [...fixedRules, ...dynamic];
-    const changed = reordered.some((m, i) => m !== messages[i]);
-    return changed ? reordered : messages;
+    return null;
   }
 
-  function estimatePrefixStability(messages) {
-    if (!Array.isArray(messages)) return 0;
-    let fixedLen = 0, total = 0;
-    for (const msg of messages) {
-      const len = (typeof msg.content === 'string' ? msg.content.length : 0);
-      total += len;
-      if (msg.role === 'system' && /【主角|物品|计划|输出协议|检查记录】/.test(msg.content || '')) {
-        fixedLen += len;
-      }
-    }
-    return total > 0 ? Math.round((fixedLen / total) * 100) : 0;
-  }
-
-  function extractUsage(responseData) {
-    const usage = responseData?.usage || responseData?.choices?.[0]?.usage || {};
+  function extractUsage(data) {
+    const usage = data?.usage ?? data?.choices?.[0]?.usage;
+    if (!usage || typeof usage !== 'object') return null;
     return {
-      input: usage.prompt_tokens || usage.input_tokens || null,
-      output: usage.completion_tokens || usage.output_tokens || null,
-      cacheHit: usage.prompt_cache_hit_tokens || usage.cache_hit_tokens || null,
-      cacheMiss: usage.prompt_cache_miss_tokens || usage.cache_miss_tokens || null
+      input: readCounter(usage, 'prompt_tokens', 'input_tokens'),
+      output: readCounter(usage, 'completion_tokens', 'output_tokens'),
+      cacheHit: readCounter(usage, 'prompt_cache_hit_tokens', 'cache_hit_tokens'),
+      cacheMiss: readCounter(usage, 'prompt_cache_miss_tokens', 'cache_miss_tokens')
     };
+  }
+
+  function hitRate() {
+    const total = stats.cacheHitTokens + stats.cacheMissTokens;
+    return total > 0 ? ((stats.cacheHitTokens / total) * 100).toFixed(1) + '%' : '未知';
+  }
+
+  function recordUsage(usage) {
+    if (!usage) return;
+    stats.usageResponses++;
+    if (usage.input !== null) { stats.inputTokens += usage.input; stats.inputSamples++; }
+    if (usage.output !== null) { stats.outputTokens += usage.output; stats.outputSamples++; }
+    if (usage.cacheHit !== null && usage.cacheMiss !== null) {
+      stats.cacheHitTokens += usage.cacheHit;
+      stats.cacheMissTokens += usage.cacheMiss;
+      stats.cacheSamples++;
+    }
   }
 
   function updateStatsUI() {
     const el = document.getElementById('raccoon-stats');
     if (!el) return;
-    const totalCache = stats.cacheHitTokens + stats.cacheMissTokens;
-    const hitRate = totalCache > 0
-      ? ((stats.cacheHitTokens / totalCache) * 100).toFixed(1) + '%'
-      : '未知';
+    const input = stats.inputSamples ? stats.inputTokens : '未知';
+    const output = stats.outputSamples ? stats.outputTokens : '未知';
     el.innerHTML = `
-      识别: ${stats.identified} | 优化: ${stats.optimized} | 前缀改善: ${stats.prefixImproved}<br>
-      输入 Token: ${stats.inputTokens || '未知'} | 输出 Token: ${stats.outputTokens || '未知'}<br>
-      缓存命中率: ${hitRate}
+      识别: ${stats.identified} | 待统计: ${stats.observationsPending} | 跳过: ${stats.observationsSkipped}<br>
+      输入 Token: ${input} | 输出 Token: ${output}<br>
+      缓存命中率: ${hitRate()} | 有效缓存统计: ${stats.cacheSamples}/${stats.identified}
     `;
+  }
+
+  function resetStats() {
+    statsEpoch++;
+    Object.keys(stats).forEach(k => { stats[k] = 0; });
+    updateStatsUI();
+  }
+
+  // Independent background read; always preserve and return the original Response.
+  // Bound size, concurrent readers and time, and never await cancellation of a tee.
+  async function observeResponse(response, epoch) {
+    let reader, timer, timedOut = false;
+    try {
+      if (!response.ok || !response.body || activeObservations >= MAX_OBSERVATIONS) {
+        if (epoch === statsEpoch) stats.observationsSkipped++;
+        return;
+      }
+      const contentType = response.headers.get('content-type') || '';
+      const isSSE = /text\/event-stream/i.test(contentType);
+      if (!isSSE && !/\bjson\b/i.test(contentType)) {
+        if (epoch === statsEpoch) stats.observationsSkipped++;
+        return;
+      }
+      const declaredLength = Number(response.headers.get('content-length'));
+      if (declaredLength > MAX_RESPONSE_BYTES) {
+        if (epoch === statsEpoch) stats.observationsSkipped++;
+        return;
+      }
+      reader = response.clone().body.getReader();
+      activeObservations++;
+      if (epoch === statsEpoch) stats.observationsPending++;
+      timer = setTimeout(() => {
+        timedOut = true;
+        void reader.cancel().catch(() => {});
+      }, OBSERVATION_TIMEOUT_MS);
+      const decoder = new TextDecoder();
+      let bytes = 0, buffer = '', lastUsage = null;
+      function consumeSSE(final = false) {
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || '';
+        if (final && buffer) { lines.push(buffer); buffer = ''; }
+        for (const line of lines) {
+          if (!line.startsWith('data:')) continue;
+          const data = line.slice(5).trim();
+          if (!data || data === '[DONE]') continue;
+          try { const u = extractUsage(JSON.parse(data)); if (u) lastUsage = u; } catch { /* non-JSON frame */ }
+        }
+      }
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (timedOut || epoch !== statsEpoch) return;
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > MAX_RESPONSE_BYTES) {
+          stats.observationsSkipped++;
+          return;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        if (isSSE) consumeSSE();
+      }
+      buffer += decoder.decode();
+      if (isSSE) consumeSSE(true);
+      else lastUsage = extractUsage(JSON.parse(buffer));
+      if (epoch === statsEpoch) recordUsage(lastUsage);
+    } catch {
+      if (epoch === statsEpoch) stats.observationsSkipped++;
+    } finally {
+      if (reader) {
+        clearTimeout(timer);
+        activeObservations--;
+        if (epoch === statsEpoch) {
+          stats.observationsPending--;
+          if (timedOut) stats.observationsSkipped++;
+        }
+        void reader.cancel().catch(() => {});
+      }
+      if (epoch === statsEpoch) updateStatsUI();
+    }
   }
 
   function bindSettingsUI() {
@@ -126,8 +206,10 @@
     if (!enabled) return;
 
     enabled.checked = settings.enabled;
-    observe.checked = settings.observeOnly;
-    optimize.checked = settings.optimize;
+    observe.checked = true;
+    observe.disabled = true;
+    optimize.checked = false;
+    optimize.disabled = true;
 
     enabled.onchange = () => {
       settings.enabled = enabled.checked;
@@ -135,99 +217,51 @@
       if (settings.enabled) installFetchHook();
       else uninstallFetchHook();
     };
-    observe.onchange = () => {
-      settings.observeOnly = observe.checked;
-      saveSettings();
-    };
-    optimize.onchange = () => {
-      settings.optimize = optimize.checked;
-      saveSettings();
-    };
-    if (resetBtn) {
-      resetBtn.onclick = () => {
-        Object.keys(stats).forEach(k => { stats[k] = 0; });
-        updateStatsUI();
-      };
-    }
+    if (resetBtn) resetBtn.onclick = resetStats;
     updateStatsUI();
   }
 
-  async function installFetchHook() {
-    if (originalFetch) return;
-    originalFetch = window.fetch.bind(window);
-
-    window.fetch = async function (input, init) {
+  function installFetchHook() {
+    if (installedHook) return;
+    originalFetch = window.fetch;
+    const upstream = originalFetch;
+    installedHook = async function (input, init) {
       const url = typeof input === 'string' ? input : (input?.url || '');
       const isGenerate = url.includes('/api/backends/chat-completions/generate');
 
-      if (!settings.enabled || !isGenerate || !init || init.method !== 'POST') {
-        return originalFetch(input, init);
+      if (!settings.enabled || !isGenerate || !init || String(init.method).toUpperCase() !== 'POST') {
+        return upstream.call(this, input, init);
       }
-
       let body;
       try {
-        body = typeof init.body === 'string' ? JSON.parse(init.body) : init.body;
+        body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
       } catch {
-        return originalFetch(input, init);
+        return upstream.call(this, input, init);
       }
-
       stats.requests++;
-      if (!isBaiBaiRequest(body)) {
-        return originalFetch(input, init);
-      }
-
+      if (!isBaiBaiRequest(body)) return upstream.call(this, input, init);
       stats.identified++;
-      const originalStability = estimatePrefixStability(body.messages);
-      let didOptimize = false;
-
-      if (settings.optimize && !settings.observeOnly) {
-        try {
-          const newMessages = optimizeMessages(body.messages);
-          if (newMessages !== body.messages) {
-            const newStability = estimatePrefixStability(newMessages);
-            if (newStability >= originalStability) {
-              body.messages = newMessages;
-              init.body = JSON.stringify(body);
-              didOptimize = true;
-              stats.optimized++;
-              if (newStability > originalStability) stats.prefixImproved++;
-            }
-          }
-        } catch (e) {
-          console.warn('[ST-Raccoon-Cache] 优化异常，回退原始请求', e);
-        }
+      const epoch = statsEpoch;
+      if (settings.logToConsole) console.debug('[ST-Raccoon-Cache] 识别到柏宝书副请求（仅观察）');
+      updateStatsUI();
+      const response = await upstream.call(this, input, init);
+      if (settings.enabled && epoch === statsEpoch) {
+        // Do not await parsing, even for a delayed or streaming response.
+        void observeResponse(response, epoch);
       }
-
-      if (settings.logToConsole) {
-        console.debug('[ST-Raccoon-Cache] 识别到柏宝书副请求', {
-          observeOnly: settings.observeOnly,
-          optimized: didOptimize,
-          stability: originalStability + '%'
-        });
-      }
-
-      const response = await originalFetch(input, init);
-
-      try {
-        const clone = response.clone();
-        const data = await clone.json();
-        const usage = extractUsage(data);
-        if (usage.input != null) stats.inputTokens += usage.input;
-        if (usage.output != null) stats.outputTokens += usage.output;
-        if (usage.cacheHit != null) stats.cacheHitTokens += usage.cacheHit;
-        if (usage.cacheMiss != null) stats.cacheMissTokens += usage.cacheMiss;
-        updateStatsUI();
-      } catch { /* 流式或非 JSON */ }
-
       return response;
     };
+    window.fetch = installedHook;
   }
 
   function uninstallFetchHook() {
-    if (originalFetch) {
+    if (installedHook && window.fetch === installedHook) {
       window.fetch = originalFetch;
+      installedHook = null;
       originalFetch = null;
     }
+    // If another extension wrapped our hook, do not clobber its wrapper.
+    // Our disabled hook passes through until re-enabled.
   }
 
   async function injectSettings() {
@@ -263,7 +297,7 @@
     loadSettings();
     if (settings.enabled) installFetchHook();
     setTimeout(injectSettings, 1500);
-    console.log('[ST-Raccoon-Cache] V0.3 已加载。默认关闭。');
+    console.log('[ST-Raccoon-Cache] V0.4 已加载。默认关闭。');
   }
 
   if (document.readyState === 'loading') {
@@ -281,26 +315,21 @@
       const el = document.getElementById('raccoon-enabled');
       if (el) el.checked = settings.enabled;
     },
-    setObserveOnly: (v) => {
-      settings.observeOnly = !!v;
+    setObserveOnly: () => {
+      settings.observeOnly = true;
       saveSettings();
-      const el = document.getElementById('raccoon-observe');
-      if (el) el.checked = settings.observeOnly;
+      return true;
     },
-    setOptimize: (v) => {
-      settings.optimize = !!v;
+    setOptimize: () => {
+      settings.optimize = false;
       saveSettings();
-      const el = document.getElementById('raccoon-optimize');
-      if (el) el.checked = settings.optimize;
+      return false;
     },
-    getStats: () => {
-      const totalCache = stats.cacheHitTokens + stats.cacheMissTokens;
-      const hitRate = totalCache > 0 ? ((stats.cacheHitTokens / totalCache) * 100).toFixed(1) + '%' : '未知';
-      return { ...stats, hitRate, note: '缓存数据不可获得时显示未知' };
-    },
-    resetStats: () => {
-      Object.keys(stats).forEach(k => { stats[k] = 0; });
-      updateStatsUI();
-    }
+    getStats: () => ({
+      ...stats,
+      hitRate: hitRate(),
+      note: '只汇总同时存在且有效的命中/未命中计数；没有数据不等于零'
+    }),
+    resetStats
   };
 })();
