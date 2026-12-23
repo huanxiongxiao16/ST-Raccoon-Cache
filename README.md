@@ -1,4 +1,4 @@
-# 浣熊缓存助手 (ST-Raccoon-Cache) V0.2
+# 浣熊缓存助手 (ST-Raccoon-Cache) V0.3
 
 针对 **柏宝书 (ST-BaiBai-Book)** 副 API 请求进行缓存友好型优化的独立 SillyTavern 第三方扩展。
 
@@ -8,7 +8,7 @@
 初始适配版本：v1.3.7  
 DeepSeek 缓存说明：https://api-docs.deepseek.com/guides/kv_cache/
 
-**当前状态：V0.2，已实现保守前缀稳定化优化。默认关闭。**
+**当前状态：V0.3，已加入基础设置面板与实时统计。默认关闭。**
 
 ---
 
@@ -27,14 +27,14 @@ DeepSeek 缓存说明：https://api-docs.deepseek.com/guides/kv_cache/
 
 ---
 
-## 功能现状（V0.2）
+## 功能现状（V0.3）
 
 - [x] 精准识别柏宝书副请求（特征匹配）
 - [x] 观察模式（默认）
 - [x] 本地统计（请求次数、识别次数、缓存 token、前缀改善次数；不可获得时显示未知）
 - [x] 一键开关 / 恢复原始行为
 - [x] 保守前缀稳定化优化（将固定规则 system 消息前置，不修改任何内容与角色）
-- [ ] 完整设置面板 UI
+- [x] 基础设置面板（实时统计显示 + 开关）
 - [ ] 更细致的世界书拆分（首版不猜测拆分）
 
 默认关闭。开启后默认观察模式（只记录不修改）。
@@ -48,12 +48,13 @@ DeepSeek 缓存说明：https://api-docs.deepseek.com/guides/kv_cache/
    https://github.com/huanxiongxiao16/ST-Raccoon-Cache
    ```
 2. 重启 SillyTavern。
-3. 扩展加载后默认关闭。可通过控制台：
+3. 扩展加载后默认关闭。设置面板会尝试注入到扩展设置区域。
+4. 也可通过控制台：
    ```js
-   STRaccoonCache.enable(true);          // 启用
-   STRaccoonCache.setObserveOnly(false); // 关闭观察，允许优化
-   STRaccoonCache.setOptimize(true);     // 开启优化
-   STRaccoonCache.getStats();            // 查看统计
+   STRaccoonCache.enable(true);
+   STRaccoonCache.setObserveOnly(false);
+   STRaccoonCache.setOptimize(true);
+   STRaccoonCache.getStats();
    ```
 
 ## 卸载
@@ -77,7 +78,7 @@ DeepSeek 缓存说明：https://api-docs.deepseek.com/guides/kv_cache/
 ## 后续计划
 
 1. 在观察模式下收集真实请求样本进一步调优识别与重排。
-2. 完善设置面板与统计展示。
+2. 优化设置面板注入位置与样式。
 3. 测试通过后由用户决定是否公开仓库以便 URL 安装。
 
 ---
