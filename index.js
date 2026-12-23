@@ -1,4 +1,4 @@
-/* ST-Raccoon-Cache V0.5.1
+/* ST-Raccoon-Cache V0.5.2
  * 针对柏宝书副 API 请求的缓存友好型优化
  * 默认关闭。仅观察；不修改请求。
  * 不修改上游、不额外调用 API、不上传数据。
@@ -55,23 +55,42 @@
     return ['system', 'user', 'assistant', 'tool', 'developer'].includes(role) ? role : 'other';
   }
 
-  async function fingerprint(key, value) {
+  async function makeFingerprintContext() {
+    // HTTPS/localhost: browser-native HMAC; regular HTTP/LAN: reuse ST's bundled
+    // js-sha256 HMAC with a fresh cryptographically random session key.
+    // No insecure hash fallback, external requests, or persisted key.
+    if (globalThis.crypto?.subtle) {
+      const subtle = globalThis.crypto.subtle;
+      const key = await subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      return { method: 'webcrypto', sign: async bytes => {
+        const digest = await subtle.sign('HMAC', key, bytes);
+        return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+      }};
+    }
+    const sha256 = globalThis.SillyTavern?.libs?.sha256;
+    if (typeof sha256?.hmac === 'function' && typeof globalThis.crypto?.getRandomValues === 'function') {
+      const key = globalThis.crypto.getRandomValues(new Uint8Array(32));
+      return { method: 'st-hmac', sign: bytes => sha256.hmac(key, bytes) };
+    }
+    return null;
+  }
+
+  async function fingerprint(context, value) {
     // JSON encoding preserves even isolated UTF-16 surrogate units.
     const bytes = new TextEncoder().encode(JSON.stringify(value));
-    const digest = await globalThis.crypto.subtle.sign('HMAC', key, bytes);
-    return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+    return context.sign(bytes);
   }
 
   async function buildPrefix(body, scope, epoch) {
-    if (!globalThis.crypto?.subtle) return { status: 'crypto-unavailable' };
     if (scope === null) return { status: 'unknown-chat' };
     if (body.messages.length > MAX_PREFIX_MESSAGES ||
         body.messages.some(m => !m || typeof m.content !== 'string')) {
       return { status: 'unsupported-messages' };
     }
-    sessionKeyPromise ??= globalThis.crypto.subtle.generateKey(
-      { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    // Retry the availability check on a later request if ST's library has not loaded yet.
+    sessionKeyPromise ??= makeFingerprintContext();
     const key = await sessionKeyPromise;
+    if (!key) { sessionKeyPromise = null; return { status: 'crypto-unavailable' }; }
     const scopeHash = await fingerprint(key, scope);
     const controls = await fingerprint(key, [body.tools ?? null, body.tool_choice ?? null,
       body.functions ?? null, body.function_call ?? null]);
@@ -96,11 +115,12 @@
       messages.push({ meta, chunks, length: content.length, role: roleLabel(m.role) });
       totalChars += content.length;
     }
-    return { status: 'ready', scopeHash, controls, messages, totalChars };
+    return { status: 'ready', scopeHash, controls, messages, totalChars, hashBackend: key.method };
   }
 
   function comparePrefix(before, after, row) {
     row.totalChars = after.totalChars;
+    row.hashBackend = after.hashBackend;
     if (!before || before.id !== row.id - 1 || before.scopeHash !== after.scopeHash) {
       row.status = 'baseline';
       return;
@@ -195,7 +215,7 @@
 
   function formatDiagnostics() {
     const labels = { waiting: '计算中', baseline: '建立基线', 'controls-changed': '工具定义/选择变化，不比较',
-      'unknown-chat': '未识别会话，不比较', 'crypto-unavailable': '浏览器未提供安全哈希',
+      'unknown-chat': '未识别会话，不比较', 'crypto-unavailable': '无安全哈希接口或酒馆内置库',
       'unsupported-messages': '非纯文本或消息过多', 'too-large': '请求超限',
       busy: '诊断忙，跳过', error: '诊断失败', cancelled: '已取消' };
     return prefixRows.length ? prefixRows.map(r => {
@@ -544,7 +564,7 @@
     loadSettings();
     if (settings.enabled) installFetchHook();
     setTimeout(injectSettings, 1500);
-    console.log('[ST-Raccoon-Cache] V0.5.1 已加载。默认关闭。');
+    console.log('[ST-Raccoon-Cache] V0.5.2 已加载。默认关闭。');
   }
 
   if (document.readyState === 'loading') {

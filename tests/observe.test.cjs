@@ -255,3 +255,25 @@ test('empty report distinguishes disabled, no route, invalid JSON, unsupported b
   h.api.resetStats();assert.equal(h.api.getDiagnostics().capture.generatePosts,0);
   h.api.enable(false);assert.equal(h.api.getDiagnostics().capture.enabled,false);
 });
+
+test('HTTP fallback uses host HMAC with random key, no plaintext report and same prefix finding',async()=>{
+  const c=require('node:crypto');
+  const httpCrypto={getRandomValues:c.webcrypto.getRandomValues.bind(c.webcrypto)};
+  const h=harness(()=>json({}),{enabled:true},'chat',httpCrypto);
+  let used=0;
+  h.context.SillyTavern.libs={sha256:{hmac:(key,bytes)=>{
+    used++;return c.createHmac('sha256',key).update(bytes).digest('hex');
+  }}};
+  await diagRequest(h,diagBody('fixtureA'));
+  await diagRequest(h,diagBody('fixtureB'));
+  const r=rows(h).at(-1);
+  assert.equal(r.hashBackend,'st-hmac');assert.equal(r.status,'changed');
+  assert.equal(r.changeMessage,2);assert.ok(used>0);
+  assert.ok(!JSON.stringify(h.api.getDiagnostics()).includes('fixtureA'));
+});
+test('HTTP without secure random or host HMAC fails closed without blocking fetch',async()=>{
+  const h=harness(()=>json({}),{enabled:true},'chat',{});
+  h.context.SillyTavern.libs={sha256:{hmac:()=>{throw Error('must not call without randomness')}}};
+  await diagRequest(h,diagBody('fixture'));
+  assert.equal(rows(h)[0].status,'crypto-unavailable');assert.equal(h.calls.length,1);
+});
