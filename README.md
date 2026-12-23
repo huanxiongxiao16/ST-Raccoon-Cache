@@ -1,87 +1,45 @@
-# 浣熊缓存助手 (ST-Raccoon-Cache) V0.3
+# 浣熊缓存助手 (ST-Raccoon-Cache) v0.4.0
 
-针对 **柏宝书 (ST-BaiBai-Book)** 副 API 请求进行缓存友好型优化的独立 SillyTavern 第三方扩展。
+SillyTavern 的柏宝书副 API 缓存观察扩展。默认关闭。不修改上游、不修改请求及记忆，不额外调用 API，不上传数据。
 
-目标：在不牺牲记忆质量的前提下，通过稳定前缀顺序，提高 DeepSeek KV Cache 命中率，降低实际消费。
+## 本次修复
+
+- 非阻塞观察：原始 fetch 响应立即交还给酒馆；后台统计 JSON 或常见 SSE data 帧中的 usage，不等整个流结束才返回。
+- 缓存计数保留真实的 0；缺失、负数、非整数或字符串不计作真实计数。仅汇总同时提供有效命中/未命中 token 数的响应，显示覆盖数。无完整计数或总计为 0 时命中率显示「未知」。输入/输出 token 单独统计。
+- 缩窄副请求识别：依赖 tool_choice:none 和 system 消息中的柏宝书特定协议标记。不再因为普通聊天提及「柏宝书」而识别。未识别请求完全原样放行。
+- **暂停 v0.3 的前缀重排优化**，包括升级前已保存的优化设置。重排改变消息顺序，且固定规则占比不是跨请求公共前缀的证明；不能用它宣称省钱。
+- 后台观察最多同时 4 个响应、每个最多 2 MiB、最长 30 秒，超限或无法解析时停止统计。重置不会混入旧请求的统计；关闭时不覆盖其他扩展安装的 fetch 包装器。
+
+统计不是付费账单：中转接口可能省略 usage 或缓存字段；命中率仅代表已获取完整计数的请求。SSE 需要有可解析的 usage 帧；没有则显示统计覆盖不足。避免将未知计数视为 0。
+
+## 安装与升级
+
+1. SillyTavern → 扩展 → 安装扩展，或已有扩展选择更新。
+   私有仓库需要使用有权限的 GitHub 连接，仓库不公开。
+   https://github.com/huanxiongxiao16/ST-Raccoon-Cache
+2. 刷新/重启酒馆。在扩展设置中打开「启用插件」。
+3. 观察模式固定启用；优化暂不可启用。卸载扩展不会修改柏宝书记忆。
+
+兼容控制台方法：
+```js
+STRaccoonCache.enable(true);
+STRaccoonCache.getStats();
+STRaccoonCache.resetStats();
+STRaccoonCache.enable(false);
+```
+
+## 离线回归
+
+无需安装依赖或调用模型：
+```sh
+node --test tests/observe.test.cjs
+```
+测试覆盖流式首块先于终块交还、完整/缺失/异常计数、零值、普通聊天、不重排请求、重置、关闭及超限回退。仅用合成请求，不含真实聊天、密钥或账单。
+
+尚未在用户的 Android 酒馆或实际中转接口验证。当前版本只修复观测与统计，不承诺命中率提高或费用下降。
 
 上游：https://github.com/baibai-git/ST-BaiBai-Book  
-初始适配版本：v1.3.7  
 DeepSeek 缓存说明：https://api-docs.deepseek.com/guides/kv_cache/
-
-**当前状态：V0.3，已加入基础设置面板与实时统计。默认关闭。**
-
----
-
-## 技术可行性结论（已独立复核）
-
-经过对柏宝书公开源码（`src/api/client.ts`、`src/memory/engine.ts`、`src/memory/prompts.ts`）与 SillyTavern 扩展机制的独立分析：
-
-- 副 API 请求通过 ST 代理端点 `/api/backends/chat-completions/generate` 发送。
-- 请求体具有可识别特征：`tool_choice: 'none'` + 消息内容中包含柏宝书特有标记（如 `[BBS_REQ:...]`、规则标题 `【主角当前档案规则】`、输出协议特征等）。
-- SillyTavern 提供 `generate_interceptor` 与相关事件，但副请求为直接 fetch，不经过主对话拦截器路径。
-- 因此**独立扩展可通过精准的 fetch 拦截 + 特征匹配**实现识别与优化，无需修改上游源码，也不会影响主聊天或其他请求。
-- 无法可靠识别时直接放行，异常时回退原始请求。
-- 完全支持安卓端 SillyTavern（纯前端 JS）。
-
-**结论：独立扩展方案可行。**
-
----
-
-## 功能现状（V0.3）
-
-- [x] 精准识别柏宝书副请求（特征匹配）
-- [x] 观察模式（默认）
-- [x] 本地统计（请求次数、识别次数、缓存 token、前缀改善次数；不可获得时显示未知）
-- [x] 一键开关 / 恢复原始行为
-- [x] 保守前缀稳定化优化（将固定规则 system 消息前置，不修改任何内容与角色）
-- [x] 基础设置面板（实时统计显示 + 开关）
-- [ ] 更细致的世界书拆分（首版不猜测拆分）
-
-默认关闭。开启后默认观察模式（只记录不修改）。
-
----
-
-## 安装
-
-1. 在 SillyTavern → 扩展 → 安装扩展，填入本仓库地址（私有仓库需有权限或先公开）：
-   ```
-   https://github.com/huanxiongxiao16/ST-Raccoon-Cache
-   ```
-2. 重启 SillyTavern。
-3. 扩展加载后默认关闭。设置面板会尝试注入到扩展设置区域。
-4. 也可通过控制台：
-   ```js
-   STRaccoonCache.enable(true);
-   STRaccoonCache.setObserveOnly(false);
-   STRaccoonCache.setOptimize(true);
-   STRaccoonCache.getStats();
-   ```
-
-## 卸载
-
-扩展管理中删除即可。不会修改柏宝书数据或记忆存档。
-
----
-
-## 禁止事项遵守情况
-
-- 不修改柏宝书原仓库
-- 不修改/迁移/删除用户记忆
-- 不额外调用模型 API
-- 不上传用户数据
-- 不要求独立服务器
-- 不牺牲记忆完整性
-- 不未经许可复制上游代码
-
----
-
-## 后续计划
-
-1. 在观察模式下收集真实请求样本进一步调优识别与重排。
-2. 优化设置面板注入位置与样式。
-3. 测试通过后由用户决定是否公开仓库以便 URL 安装。
-
----
 
 作者：浣熊小  
 仅用于个人与测试，未经确认前保持私有。
