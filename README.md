@@ -1,6 +1,12 @@
-# 浣熊缓存助手 (ST-Raccoon-Cache) v0.5.2
+# 浣熊缓存助手 (ST-Raccoon-Cache) v0.5.3
 
 SillyTavern 的柏宝书副 API 缓存观察扩展。默认关闭。不修改上游、不修改请求及记忆，不额外调用 API，不上传数据。
+
+## v0.5.3：定位首条 system 的变化
+
+- 报告提供最多前12条消息的角色、长度、公开模板标记类型与标记位置；同范围相邻请求增加同位置完整相等标记。它们不是正文或消息来源的保证。另标注摘要/批量/总结协议线索，避免把不同任务混为一谈。
+- 增加 usageState，区分无 usage、缺少缓存字段、冲突/不完整计数、读取失败与完整统计。若服务端只给标准 prompt_tokens_details.cached_tokens 与有效 prompt_tokens，可按 [DeepSeek 官方字段说明](https://api-docs.deepseek.com/api/create-chat-completion/) 推算未命中，并标注来源；不会把未知计数当作零。冲突值不汇总。
+- 仍只观察，不改消息、不调用额外 API、不上传、不保存正文或指纹。
 
 ## v0.5.2：手机/局域网 HTTP 兼容性
 

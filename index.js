@@ -1,4 +1,4 @@
-/* ST-Raccoon-Cache V0.5.2
+/* ST-Raccoon-Cache V0.5.3
  * 针对柏宝书副 API 请求的缓存友好型优化
  * 默认关闭。仅观察；不修改请求。
  * 不修改上游、不额外调用 API、不上传数据。
@@ -29,6 +29,7 @@
   const MAX_PREFIX_MESSAGES = 512;
   const MAX_PREFIX_PENDING = 2;
   const MAX_PREFIX_ROWS = 10;
+  const MAX_LAYOUT_MESSAGES = 12;
   let prefixRows = [], previousPrefix = null, diagnosticEpoch = 0;
   let prefixSequence = 0, prefixPending = 0, prefixQueue = Promise.resolve();
   let sessionKeyPromise = null;
@@ -45,7 +46,8 @@
   function diagnosticRow() {
     const row = { id: ++prefixSequence, status: 'waiting', previous: null,
       sameChars: null, totalChars: null, changeMessage: null, changeRole: null,
-      changeOffset: null, uncertainChars: null, hit: null, miss: null };
+      changeOffset: null, uncertainChars: null, hit: null, miss: null,
+      usageState: 'pending', usageSource: null, inputTokens: null, outputTokens: null };
     prefixRows.push(row);
     if (prefixRows.length > MAX_PREFIX_ROWS) prefixRows.shift();
     return row;
@@ -53,6 +55,40 @@
 
   function roleLabel(role) {
     return ['system', 'user', 'assistant', 'tool', 'developer'].includes(role) ? role : 'other';
+  }
+
+  // Labels are a closed list of public upstream template markers, not text excerpts.
+  // A match is evidence of the marker's presence, not proof of its origin.
+  function messageMarker(role, content) {
+    if (role !== 'system') return null;
+    const head = content.slice(0, 1024);
+    const markers = [
+      ['core', '<nvwa_standalone_core>'],
+      ['character', '【角色设定(角色卡设定,只读参考)】'],
+      ['persona', '【主角设定(用户操控的主角本人设定,只读参考)】'],
+      ['world-info', '【世界设定(世界书激活的相关设定,只读参考)】'],
+      ['task-switch', '【任务切换】'],
+      ['summary-rules', '【主角当前档案规则】'],
+      ['output-checklist', '【检查记录与最终结果输出协议】']
+    ];
+    let found = null;
+    for (const [label, signature] of markers) {
+      const offset = head.indexOf(signature);
+      if (offset >= 0 && (!found || offset < found.offset)) found = { label, offset };
+    }
+    return found;
+  }
+
+  function taskHint(messages) {
+    let summary = false, compression = false, batch = false;
+    for (const m of messages) {
+      if (m.role !== 'system') continue;
+      if (m.content.includes('【摘要复核】')) summary = true;
+      if (m.content.includes('【压缩复核】')) compression = true;
+      if (m.content.includes('【批量任务说明(关键)】') || m.content.includes('【输出前思考(逐楼核查)】')) batch = true;
+    }
+    if (compression && (summary || batch)) return 'mixed';
+    return compression ? 'compression' : batch ? 'batch' : summary ? 'summary' : 'unknown';
   }
 
   async function makeFingerprintContext() {
@@ -112,15 +148,23 @@
         // Give the host a chance to process UI/stream events.
         await new Promise(resolve => setTimeout(resolve, 0));
       }
-      messages.push({ meta, chunks, length: content.length, role: roleLabel(m.role) });
+      messages.push({ meta, chunks, length: content.length, role: roleLabel(m.role),
+        marker: messageMarker(m.role, content) });
       totalChars += content.length;
     }
-    return { status: 'ready', scopeHash, controls, messages, totalChars, hashBackend: key.method };
+    return { status: 'ready', scopeHash, controls, messages, totalChars, hashBackend: key.method,
+      taskHint: taskHint(body.messages) };
   }
 
   function comparePrefix(before, after, row) {
     row.totalChars = after.totalChars;
     row.hashBackend = after.hashBackend;
+    row.taskHint = after.taskHint;
+    row.messageCount = after.messages.length;
+    row.layout = after.messages.slice(0, MAX_LAYOUT_MESSAGES).map((m, i) => ({
+      message: i + 1, role: m.role, chars: m.length, marker: m.marker?.label ?? null,
+      markerOffset: m.marker?.offset ?? null, sameAtIndex: null
+    }));
     if (!before || before.id !== row.id - 1 || before.scopeHash !== after.scopeHash) {
       row.status = 'baseline';
       return;
@@ -129,6 +173,11 @@
     if (before.controls !== after.controls) { row.status = 'controls-changed'; return; }
     let same = 0;
     const a = before.messages, b = after.messages;
+    for (const entry of row.layout) {
+      const x = a[entry.message - 1], y = b[entry.message - 1];
+      entry.sameAtIndex = !!x && x.meta === y.meta && x.length === y.length &&
+        x.chunks.every((chunk, j) => chunk === y.chunks[j]);
+    }
     for (let i = 0; i < Math.max(a.length, b.length); i++) {
       const x = a[i], y = b[i];
       if (!x || !y || x.meta !== y.meta) {
@@ -199,7 +248,7 @@
   }
 
   function diagnosticsReport() {
-    return { unit: 'UTF-16 字符单元（非 token）', blockSize: PREFIX_CHUNK,
+    return { version: '0.5.3', unit: 'UTF-16 字符单元（非 token）', blockSize: PREFIX_CHUNK,
       note: '仅客户端 messages 局部前缀估算；同会话、同声明模型/来源相邻识别请求；实际命中另列。',
       capture: {
         enabled: settings.enabled,
@@ -210,7 +259,7 @@
         matchedPreset: stats.matchedPreset, matchedProtocol: stats.matchedProtocol,
         matchedMarker: stats.matchedMarker
       },
-      rows: prefixRows.map(row => ({ ...row })) };
+      rows: prefixRows.map(row => ({ ...row, ...(row.layout ? { layout: row.layout.map(m => ({ ...m })) } : {}) })) };
   }
 
   function formatDiagnostics() {
@@ -314,12 +363,26 @@
   function extractUsage(data) {
     const usage = data?.usage ?? data?.choices?.[0]?.usage;
     if (!usage || typeof usage !== 'object') return null;
-    return {
-      input: readCounter(usage, 'prompt_tokens', 'input_tokens'),
-      output: readCounter(usage, 'completion_tokens', 'output_tokens'),
-      cacheHit: readCounter(usage, 'prompt_cache_hit_tokens', 'cache_hit_tokens'),
-      cacheMiss: readCounter(usage, 'prompt_cache_miss_tokens', 'cache_miss_tokens')
-    };
+    const input = readCounter(usage, 'prompt_tokens', 'input_tokens');
+    const output = readCounter(usage, 'completion_tokens', 'output_tokens');
+    let cacheHit = readCounter(usage, 'prompt_cache_hit_tokens', 'cache_hit_tokens');
+    let cacheMiss = readCounter(usage, 'prompt_cache_miss_tokens', 'cache_miss_tokens');
+    const nested = readCounter(usage.prompt_tokens_details ?? {}, 'cached_tokens');
+    const directHitPresent = usage.prompt_cache_hit_tokens != null || usage.cache_hit_tokens != null;
+    const directMissPresent = usage.prompt_cache_miss_tokens != null || usage.cache_miss_tokens != null;
+    const nestedPresent = usage.prompt_tokens_details?.cached_tokens != null;
+    let source = null;
+    if (cacheHit !== null && cacheMiss !== null) {
+      if ((!nestedPresent || nested === cacheHit) && (input === null || cacheHit + cacheMiss === input)) source = 'direct';
+    } else if (!directHitPresent && !directMissPresent && nested !== null &&
+        Number.isSafeInteger(usage.prompt_tokens) && usage.prompt_tokens >= nested) {
+      // DeepSeek documents cached_tokens as equivalent to prompt_cache_hit_tokens.
+      // Derive the complement only from a validated prompt total, never from text length.
+      cacheHit = nested; cacheMiss = usage.prompt_tokens - nested;
+      source = 'prompt-details';
+    }
+    return { input, output, cacheHit: source ? cacheHit : null, cacheMiss: source ? cacheMiss : null,
+      source, state: source ? 'complete' : (directHitPresent || directMissPresent || nestedPresent ? 'incomplete-or-conflicting-cache' : 'no-cache-fields') };
   }
 
   function hitRate() {
@@ -367,18 +430,18 @@
     let reader, timer, timedOut = false;
     try {
       if (!response.ok || !response.body || activeObservations >= MAX_OBSERVATIONS) {
-        if (epoch === statsEpoch) stats.observationsSkipped++;
+        if (epoch === statsEpoch) { stats.observationsSkipped++; row.usageState = !response.ok ? 'http-error' : 'skipped'; }
         return;
       }
       const contentType = response.headers.get('content-type') || '';
       const isSSE = /text\/event-stream/i.test(contentType);
       if (!isSSE && !/\bjson\b/i.test(contentType)) {
-        if (epoch === statsEpoch) stats.observationsSkipped++;
+        if (epoch === statsEpoch) { stats.observationsSkipped++; row.usageState = 'unsupported-response'; }
         return;
       }
       const declaredLength = Number(response.headers.get('content-length'));
       if (declaredLength > MAX_RESPONSE_BYTES) {
-        if (epoch === statsEpoch) stats.observationsSkipped++;
+        if (epoch === statsEpoch) { stats.observationsSkipped++; row.usageState = 'oversized-response'; }
         return;
       }
       reader = response.clone().body.getReader();
@@ -407,7 +470,7 @@
         if (done) break;
         bytes += value.byteLength;
         if (bytes > MAX_RESPONSE_BYTES) {
-          stats.observationsSkipped++;
+          stats.observationsSkipped++; row.usageState = 'oversized-response';
           return;
         }
         buffer += decoder.decode(value, { stream: true });
@@ -418,19 +481,22 @@
       else lastUsage = extractUsage(JSON.parse(buffer));
       if (epoch === statsEpoch) {
         recordUsage(lastUsage);
+        row.usageState = lastUsage?.state ?? 'no-usage';
+        row.usageSource = lastUsage?.source ?? null;
+        row.inputTokens = lastUsage?.input ?? null; row.outputTokens = lastUsage?.output ?? null;
         if (lastUsage && row && lastUsage.cacheHit !== null && lastUsage.cacheMiss !== null) {
           row.hit = lastUsage.cacheHit; row.miss = lastUsage.cacheMiss;
         }
       }
     } catch {
-      if (epoch === statsEpoch) stats.observationsSkipped++;
+      if (epoch === statsEpoch) { stats.observationsSkipped++; row.usageState = 'response-error'; }
     } finally {
       if (reader) {
         clearTimeout(timer);
         activeObservations--;
         if (epoch === statsEpoch) {
           stats.observationsPending--;
-          if (timedOut) stats.observationsSkipped++;
+          if (timedOut) { stats.observationsSkipped++; row.usageState = 'timeout'; }
         }
         void reader.cancel().catch(() => {});
       }
@@ -511,7 +577,9 @@
       const pendingResponse = upstream.call(this, input, init);
       queuePrefix(body, init.body.length, row);
       updateStatsUI();
-      const response = await pendingResponse;
+      let response;
+      try { response = await pendingResponse; }
+      catch (error) { if (epoch === statsEpoch) { row.usageState = 'fetch-error'; updateStatsUI(); } throw error; }
       if (settings.enabled && epoch === statsEpoch) {
         // Do not await parsing, even for a delayed or streaming response.
         void observeResponse(response, epoch, row);
@@ -564,7 +632,7 @@
     loadSettings();
     if (settings.enabled) installFetchHook();
     setTimeout(injectSettings, 1500);
-    console.log('[ST-Raccoon-Cache] V0.5.2 已加载。默认关闭。');
+    console.log('[ST-Raccoon-Cache] V0.5.3 已加载。默认关闭。');
   }
 
   if (document.readyState === 'loading') {

@@ -277,3 +277,71 @@ test('HTTP without secure random or host HMAC fails closed without blocking fetc
   await diagRequest(h,diagBody('fixture'));
   assert.equal(rows(h)[0].status,'crypto-unavailable');assert.equal(h.calls.length,1);
 });
+
+test('first-message layout identifies public template marker, prepend and changes without text leakage',async()=>{
+  const h=harness(()=>json({}));
+  const marker='<nvwa_standalone_core>';
+  const req=(dynamic, leading='')=>JSON.stringify({model:'fixture',tool_choice:'none',messages:[
+    {role:'system',content:leading+marker+'private-'+dynamic+'-'.repeat(300)},
+    {role:'system',content:'【角色设定(角色卡设定,只读参考)】private-character'},
+    {role:'system',content:'【世界设定(世界书激活的相关设定,只读参考)】private-world-'+dynamic},
+    {role:'user',content:'private-story-'+dynamic},
+    {role:'system',content:'【检查记录与最终结果输出协议】\n【摘要复核】'}
+  ]});
+  await diagRequest(h,req('secret-A'));
+  await diagRequest(h,req('secret-B','prefix'));
+  const [a,b]=rows(h);
+  assert.equal(a.taskHint,'summary');assert.equal(a.layout[0].marker,'core');assert.equal(a.layout[0].markerOffset,0);
+  assert.equal(b.layout[0].markerOffset,6);assert.equal(b.layout[0].sameAtIndex,false);
+  assert.equal(b.layout[1].marker,'character');assert.equal(b.layout[1].sameAtIndex,true);
+  assert.equal(b.layout[2].marker,'world-info');assert.equal(b.layout[2].sameAtIndex,false);
+  assert.equal(b.changeMessage,1);assert.equal(b.sameChars,0);assert.equal(b.usageState,'no-usage');
+  const exported=JSON.stringify(h.api.getDiagnostics());
+  for(const value of ['private-','secret-A','secret-B','nvwa_standalone_core','prefix"']) assert.ok(!exported.includes(value),value);
+  assert.equal(h.calls[1][1].body,req('secret-B','prefix'));
+  // Export objects cannot mutate the internal diagnostic layout.
+  b.layout[0].marker='private-mutated';assert.equal(rows(h)[1].layout[0].marker,'core');
+});
+test('message layout bounded and does not compare across model or tool changes; task hints distinguish compression',async()=>{
+  const h=harness(()=>json({}));
+  const make=(model,tools)=>JSON.stringify({model,tools,tool_choice:'none',messages:[
+    ...Array.from({length:15},()=>({role:'system',content:'synthetic'})),
+    {role:'system',content:'【检查记录与最终结果输出协议】\n【压缩复核】'}]});
+  await diagRequest(h,make('a'));
+  await diagRequest(h,make('b'));
+  await diagRequest(h,make('b',[{type:'function',function:{name:'fixture'}}]));
+  assert.equal(rows(h)[0].taskHint,'compression');assert.equal(rows(h)[0].messageCount,16);
+  assert.equal(rows(h)[0].layout.length,12);
+  assert.equal(rows(h)[1].status,'baseline');assert.equal(rows(h)[1].layout[0].sameAtIndex,null);
+  assert.equal(rows(h)[2].status,'controls-changed');assert.equal(rows(h)[2].layout[0].sameAtIndex,null);
+});
+test('nested documented cache count yields validated complement; conflicts are unknown',async()=>{
+  const cases=[
+    [{prompt_tokens:100,prompt_tokens_details:{cached_tokens:80}},'complete','prompt-details',80,20],
+    [{prompt_tokens:100,prompt_tokens_details:{cached_tokens:0}},'complete','prompt-details',0,100],
+    [{prompt_tokens:100,prompt_cache_hit_tokens:80,prompt_cache_miss_tokens:20,prompt_tokens_details:{cached_tokens:80}},'complete','direct',80,20],
+    [{prompt_tokens:100,prompt_cache_hit_tokens:80,prompt_cache_miss_tokens:20,prompt_tokens_details:{cached_tokens:70}},'incomplete-or-conflicting-cache',null,null,null],
+    [{prompt_tokens:100,prompt_tokens_details:{cached_tokens:101}},'incomplete-or-conflicting-cache',null,null,null],
+    [{prompt_tokens_details:{cached_tokens:5}},'incomplete-or-conflicting-cache',null,null,null],
+    [{prompt_tokens:100,prompt_cache_hit_tokens:'80',prompt_tokens_details:{cached_tokens:80}},'incomplete-or-conflicting-cache',null,null,null],
+    [{prompt_tokens:100,prompt_cache_hit_tokens:10,prompt_cache_miss_tokens:100},'incomplete-or-conflicting-cache',null,null,null],
+    [{prompt_tokens:100},'no-cache-fields',null,null,null]
+  ];
+  let i=0;const h=harness(()=>json({usage:cases[i++][0]}));
+  for(const [usage,state,source,hit,miss] of cases) {
+    await diagRequest(h,body);
+    const r=rows(h).at(-1);
+    assert.equal(r.usageState,state);assert.equal(r.usageSource,source);
+    assert.equal(r.hit,hit);assert.equal(r.miss,miss);
+    assert.equal(r.inputTokens,usage.prompt_tokens??null);
+  }
+  assert.equal(h.api.getStats().cacheSamples,3);
+});
+test('SSE nested usage and missing usage are distinguished, original response is untouched',async()=>{
+  let count=0;const h=harness(()=>new Response(++count===1?
+    'data: {"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":45}}}\n\ndata: [DONE]\n\n':
+    'data: {"choices":[{"delta":{"content":"fixture"}}]}\n\ndata: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}}));
+  const r=await h.request();assert.match(await r.text(),/cached_tokens/);
+  await until(()=>rows(h)[0].usageState==='complete');assert.equal(rows(h)[0].hit,45);assert.equal(rows(h)[0].miss,55);
+  await (await h.request()).text();await until(()=>rows(h)[1].usageState==='no-usage');assert.equal(rows(h)[1].hit,null);
+});
