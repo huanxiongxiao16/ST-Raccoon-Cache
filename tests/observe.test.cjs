@@ -215,3 +215,43 @@ test('settings panel IDs bind to diagnostic display, report and reset through en
   assert.equal(elements['raccoon-prefix-report'].hidden,true);
   assert.match(elements['raccoon-prefix-stats'].textContent,/等待/);
 });
+test('upstream preset stripped marker and absent tool_choice still captures task pair',async()=>{
+  const h=harness(()=>json({usage:{prompt_cache_hit_tokens:2,prompt_cache_miss_tokens:8}}));
+  const b=JSON.stringify({model:'fixture',messages:[
+    {role:'system',content:'【任务切换】以下不是剧情续写。synthetic'},
+    {role:'user',content:'现在执行上述记忆整理任务: synthetic'},
+    {role:'assistant',content:'<thinking>'}]});
+  await diagRequest(h,b);assert.equal(rows(h)[0].evidence,'preset');
+  assert.equal(h.api.getDiagnostics().capture.matchedPreset,1);
+  assert.equal(h.calls[0][1].body,b);
+});
+test('source protocol pair with absent tool_choice captures main-api summary',async()=>{
+  const h=harness(()=>json({}));
+  const b=JSON.stringify({model:'fixture',messages:[{role:'system',content:'【检查记录与最终结果输出协议】\n【摘要复核】'},{role:'user',content:'synthetic'}]});
+  await diagRequest(h,b);assert.equal(rows(h)[0].evidence,'protocol');
+  assert.equal(h.api.getDiagnostics().capture.matchedProtocol,1);
+});
+test('valid preset marker on last assistant message is recognized; user-only marker and lone protocol are not',async()=>{
+  const h=harness(()=>json({}));
+  const marker='[BBS_REQ:bbs-summary-synthetic123]';
+  for(const content of [marker,'【检查记录与最终结果输出协议】']) {
+    await (await h.request(JSON.stringify({messages:[{role:'user',content}]}))).json();
+  }
+  assert.equal(rows(h).length,0);assert.equal(h.api.getDiagnostics().capture.noProtocol,2);
+  await diagRequest(h,JSON.stringify({messages:[{role:'assistant',content:marker+'\n<thinking>'}]}));
+  assert.equal(rows(h)[0].evidence,'marker');
+});
+test('empty report distinguishes disabled, no route, invalid JSON, unsupported body and nonmatching protocol',async()=>{
+  const h=harness(()=>json({}));
+  await h.context.window.fetch('/not-a-generate',{method:'GET'});
+  await h.context.window.fetch(endpoint,{method:'POST',body:{synthetic:1}});
+  await h.request('{bad-json');
+  await h.request(JSON.stringify({messages:[{role:'user',content:'ordinary'}]}));
+  const d=h.api.getDiagnostics();
+  assert.equal(d.rows.length,0);assert.equal(d.capture.enabled,true);
+  assert.equal(d.capture.fetchSeen,4);assert.equal(d.capture.generatePosts,3);
+  assert.equal(d.capture.unsupportedBody,1);assert.equal(d.capture.invalidJson,1);assert.equal(d.capture.noProtocol,1);
+  assert.equal(d.capture.identified,0);assert.equal(d.capture.hook,'top');
+  h.api.resetStats();assert.equal(h.api.getDiagnostics().capture.generatePosts,0);
+  h.api.enable(false);assert.equal(h.api.getDiagnostics().capture.enabled,false);
+});

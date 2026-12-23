@@ -1,4 +1,4 @@
-/* ST-Raccoon-Cache V0.5
+/* ST-Raccoon-Cache V0.5.1
  * 针对柏宝书副 API 请求的缓存友好型优化
  * 默认关闭。仅观察；不修改请求。
  * 不修改上游、不额外调用 API、不上传数据。
@@ -181,6 +181,15 @@
   function diagnosticsReport() {
     return { unit: 'UTF-16 字符单元（非 token）', blockSize: PREFIX_CHUNK,
       note: '仅客户端 messages 局部前缀估算；同会话、同声明模型/来源相邻识别请求；实际命中另列。',
+      capture: {
+        enabled: settings.enabled,
+        hook: installedHook ? (window.fetch === installedHook ? 'top' : 'wrapped-or-replaced') : 'not-installed',
+        fetchSeen: stats.fetchSeen, generatePosts: stats.generatePosts,
+        unsupportedBody: stats.unsupportedBody, invalidJson: stats.invalidJson,
+        noProtocol: stats.noProtocol, identified: stats.identified,
+        matchedPreset: stats.matchedPreset, matchedProtocol: stats.matchedProtocol,
+        matchedMarker: stats.matchedMarker
+      },
       rows: prefixRows.map(row => ({ ...row })) };
   }
 
@@ -202,6 +211,14 @@
     }).join('\n') : '等待已识别的柏宝书请求…';
   }
   let stats = {
+    fetchSeen: 0,
+    generatePosts: 0,
+    unsupportedBody: 0,
+    invalidJson: 0,
+    noProtocol: 0,
+    matchedPreset: 0,
+    matchedProtocol: 0,
+    matchedMarker: 0,
     requests: 0,
     identified: 0,
     optimized: 0,
@@ -239,13 +256,30 @@
     } catch (e) { /* ignore */ }
   }
 
-  function isBaiBaiRequest(body) {
-    if (!body || body.tool_choice !== 'none' || !Array.isArray(body.messages)) return false;
-    // Require specific protocol evidence; ordinary chat mentioning the book is not a match.
-    const systemText = body.messages.filter(m => m?.role === 'system' && typeof m.content === 'string')
-      .map(m => m.content).join('\n');
-    return /\[BBS_REQ:[^\]\r\n]+\]/.test(systemText) ||
-      /【主角当前档案规则】|【物品规则】|检查记录与最终结果输出协议/.test(systemText);
+  function classifyBaiBaiRequest(body) {
+    if (!body || !Array.isArray(body.messages)) return null;
+    // Upstream 1.3.7 removes the temporary BBS_REQ marker before the real fetch,
+    // and its main-API mode does not guarantee tool_choice:none.
+    // Match task-specific protocol pairs, not arbitrary chat mentioning memory.
+    const texts = body.messages.map(m => ({
+      role: m?.role,
+      text: typeof m?.content === 'string' ? m.content : ''
+    }));
+    const system = texts.filter(m => m.role === 'system').map(m => m.text).join('\n');
+    const user = texts.filter(m => m.role === 'user').map(m => m.text).join('\n');
+    if (system.includes('【任务切换】以下不是剧情续写') &&
+        user.includes('现在执行上述记忆整理任务:')) return 'preset';
+    // Strong pairs from summary / resummary checklists, even without tool_choice.
+    if (system.includes('【检查记录与最终结果输出协议】') &&
+        /【摘要复核】|【压缩复核】|【主角当前档案规则】|【物品规则】/.test(system)) return 'protocol';
+    // Older independent mode: require explicit no-tools handshake and a specific system rule.
+    if (body.tool_choice === 'none' &&
+        /【主角当前档案规则】|【物品规则】|检查记录与最终结果输出协议/.test(system)) return 'protocol';
+    // A genuine upstream marker can be on the final assistant message;
+    // do not accept a marker pasted into an ordinary user message.
+    if (texts.some(m => (m.role === 'system' || m.role === 'assistant') &&
+        /^\s*\[BBS_REQ:bbs-summary-[A-Za-z0-9_-]+\]/.test(m.text))) return 'marker';
+    return null;
   }
 
   function readCounter(usage, ...names) {
@@ -293,6 +327,7 @@
     const input = stats.inputSamples ? stats.inputTokens : '未知';
     const output = stats.outputSamples ? stats.outputTokens : '未知';
     el.innerHTML = `
+      生成请求: ${stats.generatePosts} | 未识别: ${stats.noProtocol} | 无法读取: ${stats.unsupportedBody + stats.invalidJson}<br>
       识别: ${stats.identified} | 待统计: ${stats.observationsPending} | 跳过: ${stats.observationsSkipped}<br>
       输入 Token: ${input} | 输出 Token: ${output}<br>
       缓存命中率: ${hitRate()} | 有效缓存统计: ${stats.cacheSamples}/${stats.identified}
@@ -419,25 +454,39 @@
     originalFetch = window.fetch;
     const upstream = originalFetch;
     installedHook = async function (input, init) {
-      const url = typeof input === 'string' ? input : (input?.url || '');
-      const isGenerate = url.includes('/api/backends/chat-completions/generate');
-
-      if (!settings.enabled || !isGenerate || !init || String(init.method).toUpperCase() !== 'POST') {
+      if (!settings.enabled) return upstream.call(this, input, init);
+      stats.fetchSeen++;
+      const url = typeof input === 'string' ? input : (input?.url || input?.href || '');
+      const isGenerate = typeof url === 'string' && /\/api\/backends\/chat-completions\/generate(?:[?#]|$)/.test(url);
+      if (!isGenerate || String(init?.method ?? input?.method ?? '').toUpperCase() !== 'POST') {
+        return upstream.call(this, input, init);
+      }
+      stats.generatePosts++;
+      if (typeof init?.body !== 'string') {
+        stats.unsupportedBody++; updateStatsUI();
         return upstream.call(this, input, init);
       }
       let body;
-      try {
-        body = typeof init.body === 'string' ? JSON.parse(init.body) : null;
-      } catch {
+      try { body = JSON.parse(init.body); }
+      catch {
+        stats.invalidJson++; updateStatsUI();
         return upstream.call(this, input, init);
       }
       stats.requests++;
-      if (!isBaiBaiRequest(body)) return upstream.call(this, input, init);
+      const evidence = classifyBaiBaiRequest(body);
+      if (!evidence) {
+        stats.noProtocol++; updateStatsUI();
+        return upstream.call(this, input, init);
+      }
+      if (evidence === 'preset') stats.matchedPreset++;
+      if (evidence === 'protocol') stats.matchedProtocol++;
+      if (evidence === 'marker') stats.matchedMarker++;
       stats.identified++;
       const epoch = statsEpoch;
       if (settings.logToConsole) console.debug('[ST-Raccoon-Cache] 识别到柏宝书副请求（仅观察）');
       updateStatsUI();
       const row = diagnosticRow();
+      row.evidence = evidence;
       // Start original request before scheduling hashing. No await on diagnostics.
       const pendingResponse = upstream.call(this, input, init);
       queuePrefix(body, init.body.length, row);
@@ -495,7 +544,7 @@
     loadSettings();
     if (settings.enabled) installFetchHook();
     setTimeout(injectSettings, 1500);
-    console.log('[ST-Raccoon-Cache] V0.5 已加载。默认关闭。');
+    console.log('[ST-Raccoon-Cache] V0.5.1 已加载。默认关闭。');
   }
 
   if (document.readyState === 'loading') {

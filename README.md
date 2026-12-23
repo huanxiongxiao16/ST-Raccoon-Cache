@@ -1,6 +1,12 @@
-# 浣熊缓存助手 (ST-Raccoon-Cache) v0.5.0
+# 浣熊缓存助手 (ST-Raccoon-Cache) v0.5.1
 
 SillyTavern 的柏宝书副 API 缓存观察扩展。默认关闭。不修改上游、不修改请求及记忆，不额外调用 API，不上传数据。
+
+## v0.5.1：修复空报告排查
+
+- 核对柏宝书 1.3.7 的公开源码：预设路径会剥除临时 BBS_REQ 标记，跟随主 API 路径未必携带 tool_choice。新增预设任务头与收尾指令联合匹配、摘要/汇总检查协议组合，以及末尾 assistant 的原始请求标记识别。普通主聊中的单个用户关键词仍不匹配。
+- 报告新增 enabled、hook、fetchSeen、generatePosts、unsupportedBody、invalidJson、noProtocol、identified 与分类计数。即使没有识别请求，也能区分关闭、无生成请求、无法读取请求体和未命中协议。wrapped-or-replaced 表示外部包装器或其他扩展替换，不能单凭这一项认定钩子失效。
+- 仍为只读观察，不增加 API 调用、不修改或重排请求、不导出请求正文。刷新后计数重新开始。上游参考：https://github.com/baibai-git/ST-BaiBai-Book/blob/c0ecedb5c84fec74f4f485b14e88e39f39415df9/src/api/client.ts
 
 ## v0.5.0 新增：本地前缀诊断
 
